@@ -1,0 +1,59 @@
+#!/bin/sh
+# M2582: tell the bootloader this boot worked, so its A/B retry counter resets.
+#
+# The counter is per slot, starts at 7 and is decremented by ABL on every boot
+# attempt unless userspace marks the slot successful. A Linux that never does
+# that runs it to zero after a handful of reboots; ABL then marks the slot
+# unbootable and stops in fastboot.
+#
+# qbootctl, the AOSP bootctrl HAL ported to Linux, writes the GPT attribute
+# bits. It expects the two things an Android userspace provides, which this
+# script gives it:
+#
+#   - /dev/disk/by-partlabel/<name>, normally made by ueventd, and
+#   - qbootctl itself, installed next to this script by the initramfs.
+#
+# It is idempotent and never fails the boot.
+
+set -u
+
+QBOOTCTL=/usr/local/bin/qbootctl
+LOG=/root/m2582-bootok.log
+
+say() {
+	echo "m2582-bootok: $*"
+	echo "m2582-bootok: $*" >>"$LOG" 2>/dev/null
+	{ echo "m2582-bootok: $*" > /dev/kmsg; } 2>/dev/null
+}
+
+# 1. Android-style partition labels, derived from sysfs rather than udev.
+mkdir -p /dev/disk/by-partlabel 2>/dev/null
+n=0
+for d in /sys/class/block/sd*; do
+	[ -r "$d/uevent" ] || continue
+	name=$(sed -n 's/^PARTNAME=//p' "$d/uevent" 2>/dev/null)
+	[ -n "$name" ] || continue
+	ln -sf "/dev/${d##*/}" "/dev/disk/by-partlabel/$name" 2>/dev/null && n=$((n + 1))
+done
+say "by-partlabel: $n links"
+
+# 2. Mark this boot successful. No slot argument: qbootctl takes the active
+#    slot from the GPT when androidboot.slot_suffix is missing, which it is
+#    here (the kernel command line is baked in).
+[ -x "$QBOOTCTL" ] || { say "no $QBOOTCTL; slot state not updated"; exit 0; }
+
+state=$("$QBOOTCTL" 2>&1)
+case "$state" in
+*"Successful  : 1"*) say "already marked successful" ;;
+*)
+	if out=$("$QBOOTCTL" -m 2>&1); then
+		say "marked the boot successful: $(printf '%s' "$out" | tail -1)"
+	else
+		say "qbootctl -m failed: $(printf '%s' "$out" | tail -1)"
+	fi
+	;;
+esac
+
+# 3. One line of evidence for the next boot's log.
+say "$(printf '%s' "$state" | tr '\n' ' ')"
+exit 0

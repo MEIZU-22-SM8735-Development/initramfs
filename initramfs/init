@@ -1,0 +1,421 @@
+#!/bin/sh
+# M2582 PID 1: mount the API filesystems, find the persistent root, hand over.
+# All writable filesystems live in RAM.
+export PATH=/bin:/sbin
+export HOME=/root TERM=vt100
+# PID 1's stdout does not reach the on-screen console on this port, but writes
+# to /dev/kmsg do, so every diagnostic line goes through both. The seconds
+# since boot make the boot readable as a timeline instead of a list.
+uptime_s() {
+    cut -d' ' -f1 /proc/uptime 2>/dev/null || echo '?'
+}
+
+say() {
+    # /dev/kmsg only: an unread tty accepts one buffer and then blocks.
+    echo "$*" > /dev/kmsg 2>/dev/null
+    echo "$*"
+}
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=0755 tmpfs /run
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mount -t debugfs -o ro debugfs /sys/kernel/debug
+mount -t pstore pstore /sys/fs/pstore
+
+# configfs is needed to compose the USB gadget (the gadget block below
+# checks /sys/kernel/config).
+mkdir -p /sys/kernel/config
+mount -t configfs configfs /sys/kernel/config 2>/dev/null
+uname -a
+
+# ---------------------------------------------------------------------------
+# If a real root filesystem is packed alongside this diagnostic initramfs,
+# hand PID 1 over to it. Everything above has already run, so a failure here
+# still leaves the diagnostics on screen.
+DISTRO_ROOT=""
+mkdir -p /mnt/diskroot 2>/dev/null
+
+# Write-through makes every 4 KB write a device round trip and stalls the
+# first ext4 mount; explicit syncs cover what must survive a power cut.
+for ct in /sys/block/sda/device/scsi_disk/*/cache_type; do
+    [ -e "$ct" ] || continue
+    echo "write back" > "$ct" 2>/dev/null
+done
+# m2582.rootfs=none goes straight to the rescue shell: a torn-resize journal
+# replay does not fail, it blocks PID 1 with no gadget and no console.
+SKIP_ROOT=
+case " $(cat /proc/cmdline 2>/dev/null) " in
+    *" m2582.rootfs=none "*) SKIP_ROOT=1 ;;
+esac
+[ -n "$SKIP_ROOT" ] && say "distro root: skipped (m2582.rootfs=none)"
+
+ROOTDEV=
+for _d in /sys/block/sda/sda*; do
+    [ -e "$_d/uevent" ] || continue
+    if grep -q '^PARTNAME=linux$' "$_d/uevent" 2>/dev/null; then
+        ROOTDEV=/dev/${_d##*/}
+        break
+    fi
+done
+[ -n "$ROOTDEV" ] || ROOTDEV=/dev/sda24
+
+if [ -b "$ROOTDEV" ] && [ -z "$SKIP_ROOT" ]; then
+    if mount -t ext4 -o rw,noatime "$ROOTDEV" /mnt/diskroot 2>/dev/null; then
+        # /sbin/init is often an absolute symlink into the distro root, which
+        # does not resolve before switch_root; check the target inside it.
+        INIT_OK=
+        if [ -L /mnt/diskroot/sbin/init ]; then
+            _t=$(readlink /mnt/diskroot/sbin/init)
+            case "$_t" in
+                /*) [ -x "/mnt/diskroot$_t" ] && INIT_OK=1 ;;
+                *)  [ -x "/mnt/diskroot/sbin/$_t" ] && INIT_OK=1 ;;
+            esac
+        elif [ -x /mnt/diskroot/sbin/init ]; then
+            INIT_OK=1
+        fi
+        if [ -n "$INIT_OK" ]; then
+            DISTRO_ROOT=/mnt/diskroot
+            say "distro root: using persistent rootfs on $ROOTDEV (ext4, rw)"
+
+            # A/B bookkeeping: ABL decrements a per-slot retry counter on every
+            # boot and marks the slot unbootable at zero. misc is /dev/sda3
+            # (command[32] at 0, status[32] at 0x20); clear the command too or a
+            # stale bootonce-bootloader sends the next boot to fastboot.
+            MISC=
+            for _d in /sys/block/sda/sda*; do
+                [ -e "$_d/uevent" ] || continue
+                grep -q '^PARTNAME=misc$' "$_d/uevent" 2>/dev/null &&
+                    MISC=/dev/${_d##*/}
+            done
+            [ -n "$MISC" ] || MISC=/dev/sda3
+            if [ -b "$MISC" ]; then
+                dd if=/dev/zero of="$MISC" bs=1 seek=0 count=32 conv=notrunc 2>/dev/null
+                printf 'boot_successful' |
+                    dd of="$MISC" bs=1 seek=32 conv=notrunc 2>/dev/null
+                sync
+                say "misc: marked the boot successful on $MISC"
+            fi
+
+            # A/B slot state: give qbootctl what it needs; the inittab hook
+            # (m2582-bootok) marks the boot successful. Installed here rather
+            # than only on the rootfs so a userdata wipe cannot take the fix
+            # with it.
+            if [ -f /sbin/qbootctl ]; then
+                cp /sbin/qbootctl "$DISTRO_ROOT/usr/local/bin/qbootctl" 2>/dev/null
+                chmod 755 "$DISTRO_ROOT/usr/local/bin/qbootctl" 2>/dev/null
+                mkdir -p "$DISTRO_ROOT/usr/local/bin" 2>/dev/null
+                say "installed qbootctl into the distro root"
+            fi
+            if [ -f /sbin/m2582-bootok ]; then
+                mkdir -p "$DISTRO_ROOT/usr/local/bin" 2>/dev/null
+                cp /sbin/m2582-bootok "$DISTRO_ROOT/usr/local/bin/m2582-bootok" 2>/dev/null
+                chmod 755 "$DISTRO_ROOT/usr/local/bin/m2582-bootok" 2>/dev/null
+                if [ -f "$DISTRO_ROOT/etc/inittab" ] &&
+                   ! grep -q 'm2582-bootok' "$DISTRO_ROOT/etc/inittab"; then
+                    {
+                        cat "$DISTRO_ROOT/etc/inittab"
+                        echo '::once:/usr/local/bin/m2582-bootok'
+                    } > "$DISTRO_ROOT/etc/inittab.new" &&
+                        mv "$DISTRO_ROOT/etc/inittab.new" "$DISTRO_ROOT/etc/inittab"
+                    sync
+                    say "inittab: added the m2582 bootok hook"
+                fi
+            fi
+
+            # Give the gadget port a getty: the rootfs inittab ships it
+            # commented out, so the console accepts writes but no input. The
+            # kernel must not also own this tty as a console (console=ttyGS0
+            # makes the two writers stall).
+            if [ -f /mnt/diskroot/etc/inittab ] &&
+               ! grep -q '^ttyGS0::respawn' /mnt/diskroot/etc/inittab; then
+                {
+                    cat /mnt/diskroot/etc/inittab
+                    echo 'ttyGS0::respawn:/sbin/getty -L ttyGS0 115200 vt100'
+                } > /mnt/diskroot/etc/inittab.new &&
+                    mv /mnt/diskroot/etc/inittab.new /mnt/diskroot/etc/inittab
+                sync
+                say "inittab: added getty on ttyGS0"
+            fi
+
+            # The session hook's inittab fallback, with its own guard: the
+            # getty line above can already be present while this one is not.
+            if [ -f /mnt/diskroot/etc/inittab ] &&
+               ! grep -q 'm2582-session' /mnt/diskroot/etc/inittab; then
+                {
+                    cat /mnt/diskroot/etc/inittab
+                    echo '::once:/usr/local/bin/m2582-session'
+                } > /mnt/diskroot/etc/inittab.new &&
+                    mv /mnt/diskroot/etc/inittab.new /mnt/diskroot/etc/inittab
+                sync
+                say "inittab: added the m2582 session hook"
+            fi
+
+            # Enable cpufreq boost: EPSS marks the X4 3014/3206 MHz steps as
+            # boost and the core ignores them until the global switch is on.
+            (
+                n=0
+                while [ "$n" -lt 60 ]; do
+                    if [ -w /sys/devices/system/cpu/cpufreq/boost ]; then
+                        echo 1 > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null
+                        say "cpufreq: boost enabled (opened the X4 3.2 GHz steps)"
+                        break
+                    fi
+                    n=$((n + 1))
+                    sleep 1
+                done
+            ) &
+            BOOST_HELPER_PID=$!
+
+        else
+            say "distro root: $ROOTDEV mounted but has no /sbin/init"
+            umount /mnt/diskroot 2>/dev/null
+        fi
+    else
+        say "distro root: $ROOTDEV is not a mountable ext4 rootfs"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Arm the ADSP->APSS wake path: the IPCC IRQ is masked during suspend unless
+# the smp2p device's wake IRQ is enabled (userspace owns the policy). Gated by
+# the command line so it stays one variable per image.
+case " $(cat /proc/cmdline 2>/dev/null) " in
+    *" m2582.wake_adsp "*) ARM_ADSP_WAKE=1 ;;
+esac
+if [ -n "$ARM_ADSP_WAKE" ]; then
+    # No reg property, so the device id is derived from the parent; glob it and
+    # retry because smp2p may still be waiting for SMEM/mailbox.
+    armed=
+    n=0
+    while [ "$n" -lt 20 ]; do
+        for p in /sys/devices/platform/soc@0/*smp2p-adsp \
+                 /sys/devices/platform/*smp2p-adsp; do
+            [ -w "$p/power/wakeup" ] || continue
+            if echo enabled > "$p/power/wakeup" 2>/dev/null; then
+                say "wake: armed $p"
+                armed=1
+            else
+                say "wake: could not arm $p"
+            fi
+        done
+        [ -n "$armed" ] && break
+        n=$((n + 1))
+        sleep 1
+    done
+    [ -n "$armed" ] || say "wake: no armable smp2p-adsp device found"
+fi
+
+# ---------------------------------------------------------------------------
+# Rescue mode: /dev/sda24 has no usable root. Both failures land here (no
+# mount, or a mounted root without a tree); recovery needs a shell that can run
+# mkfs, which cannot run on the filesystem being replaced.
+if [ -z "$DISTRO_ROOT" ]; then
+    say "rescue: no usable distro root on $ROOTDEV"
+    if [ -x /sbin/m2582-usb-gadget ]; then
+        /sbin/m2582-usb-gadget --ncm || say "rescue: gadget composition failed"
+    fi
+    n=0
+    while [ ! -c /dev/ttyGS0 ] && [ "$n" -lt 20 ]; do
+        sleep 1
+        n=$((n + 1))
+    done
+    ifconfig usb0 192.168.42.1 netmask 255.255.255.0 up 2>/dev/null &&
+        say "rescue: usb0 is up at 192.168.42.1/24"
+    say "rescue: mkfs with /sbin/mke2fs, mount it, unpack the archive"
+    export PATH=/sbin:/bin
+    while :; do
+        [ -c /dev/ttyGS0 ] || { sleep 1; continue; }
+        sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+        sleep 1
+    done
+fi
+
+if [ -n "$DISTRO_ROOT" ]; then
+    # Bind, do not move: moving /dev would take /dev/kmsg away with it and
+    # every later diagnostic line would be invisible.
+    for m in dev proc sys run tmp; do
+        mkdir -p "$DISTRO_ROOT/$m" 2>/dev/null
+        mount --bind "/$m" "$DISTRO_ROOT/$m" 2>/dev/null || \
+            say "bindmount /$m -> $DISTRO_ROOT/$m failed"
+    done
+
+    # Last resort: devtmpfs should already provide these, but make sure the
+    # distro's init can open a console and /dev/null either way.
+    [ -c $DISTRO_ROOT/dev/console ] || mknod -m 600 $DISTRO_ROOT/dev/console c 5 1 2>&1
+    [ -c $DISTRO_ROOT/dev/null ] || mknod -m 666 $DISTRO_ROOT/dev/null c 1 3 2>&1
+
+    # Compose the USB gadget (CDC ACM console + CDC NCM network) as early as
+    # possible: the ACM port is the only way in and NCM moves firmware in
+    # seconds. The initramfs copy matches the running kernel, so it wins over
+    # the one on disk.
+    GADGET=/sbin/m2582-usb-gadget
+    NETINIT=/sbin/m2582-usb-net
+    if [ -x "$GADGET" ]; then
+        # Compose the gadget now -- no "ip" here, so the address is left to the
+        # distro's boot hooks, which the same script installs just below.
+        "$GADGET" --ncm
+        # Hand the kernel log to the USB console: this job opens /dev/ttyGS0
+        # when a host attaches, replays the ring buffer and follows /dev/kmsg,
+        # then reattaches on the next open.
+        (
+            while :; do
+                while [ ! -c /dev/ttyGS0 ]; do sleep 1; done
+                {
+                    echo ""
+                    echo "=== kernel log (replayed on attach) ==="
+                    dmesg 2>/dev/null
+                    echo "=== live kernel messages follow ==="
+                    cat /dev/kmsg 2>/dev/null
+                } > /dev/ttyGS0 2>&1
+                sleep 1
+            done
+        ) &
+        LOG_DELIVERY_PID=$!
+        say "log delivery started (pid $LOG_DELIVERY_PID) t=$(uptime_s)"
+        # Reinstall the distro half on every boot so a new kernel never pairs
+        # with an old copy of the script; --install writes the OpenRC hook.
+        if [ -f "$NETINIT" ]; then
+            mkdir -p "$DISTRO_ROOT/usr/local/sbin" 2>/dev/null
+            cp "$GADGET" "$DISTRO_ROOT/usr/local/sbin/m2582-usb-gadget" 2>/dev/null
+            chmod 755 "$DISTRO_ROOT/usr/local/sbin/m2582-usb-gadget" 2>/dev/null
+            "$GADGET" --install "$DISTRO_ROOT"
+        fi
+    else
+        say "usb gadget: m2582-usbgadget not found; no console and no network"
+    fi
+
+    # The reboot helper is the software route to fastboot; it travels through
+    # the initramfs because that is the only delivery route that is not the
+    # serial console.  m2582-adsp is installed for the distro shell so the ADSP
+    # can be stopped and started without rebooting.
+    for _t in /usr/bin/m2582-reboot /usr/bin/m2582-reboot.bin /sbin/m2582-adsp; do
+        if [ -x "$_t" ]; then
+            mkdir -p "$DISTRO_ROOT/usr/local/bin" 2>/dev/null
+            cp "$_t" "$DISTRO_ROOT/usr/local/bin/${_t##*/}" 2>/dev/null && \
+                chmod 755 "$DISTRO_ROOT/usr/local/bin/${_t##*/}" 2>/dev/null && \
+                say "installed ${_t##*/} into the distro root t=$(uptime_s)"
+        fi
+    done
+
+    # Session hook (udev + seatd + weston), reinstalled every boot; the inittab
+    # line above is the fallback when the OpenRC service does not take.
+    if [ -f /sbin/m2582-session ] && [ -f /sbin/m2582-session.initd ]; then
+        mkdir -p "$DISTRO_ROOT/usr/local/bin" "$DISTRO_ROOT/etc/init.d" \
+                 "$DISTRO_ROOT/etc/runlevels/default" 2>/dev/null
+        cp /sbin/m2582-session "$DISTRO_ROOT/usr/local/bin/m2582-session" 2>/dev/null
+        chmod 755 "$DISTRO_ROOT/usr/local/bin/m2582-session" 2>/dev/null
+        cp /sbin/m2582-session.initd "$DISTRO_ROOT/etc/init.d/m2582-session" 2>/dev/null
+        chmod 755 "$DISTRO_ROOT/etc/init.d/m2582-session" 2>/dev/null
+        ln -sf ../init.d/m2582-session \
+            "$DISTRO_ROOT/etc/runlevels/default/m2582-session" 2>/dev/null
+        say "installed the m2582 session hook (udev + seatd + weston) t=$(uptime_s)"
+    fi
+
+    # The kernel's firmware loader resolves /lib/firmware against this
+    # initramfs, not the root we are about to hand over to. When the ADSP
+    # firmware lives on the distro root instead, bind-mount it here before the
+    # ADSP is started below.
+    if [ -d /lib/firmware/qcom/tuna ]; then
+        :
+    elif [ -d "$DISTRO_ROOT/lib/firmware/qcom/tuna" ]; then
+        mkdir -p /lib/firmware/qcom/tuna
+        if mount --bind "$DISTRO_ROOT/lib/firmware/qcom/tuna" \
+                      /lib/firmware/qcom/tuna; then
+            say "adsp firmware: bind-mounted from $DISTRO_ROOT/lib/firmware/qcom/tuna t=$(uptime_s)"
+        else
+            say "adsp firmware: bind mount failed; the ADSP cannot start"
+        fi
+    else
+        say "adsp firmware: $DISTRO_ROOT/lib/firmware/qcom/tuna is absent"
+    fi
+
+    # The kernel resolves /lib/firmware against this initramfs, but the GPU is
+    # only opened by the compositor after handover. Copy the four files to the
+    # distro root so adreno_request_fw can find them later.
+    if [ -d /lib/firmware/qcom ]; then
+        mkdir -p "$DISTRO_ROOT/lib/firmware/qcom" 2>/dev/null
+        for _fw in /lib/firmware/qcom/gen8*; do
+            [ -f "$_fw" ] || continue
+            if cp -f "$_fw" "$DISTRO_ROOT/lib/firmware/qcom/" 2>/dev/null; then
+                say "gpu firmware: ${_fw##*/} installed into the distro root"
+            else
+                say "gpu firmware: could not install ${_fw##*/}"
+            fi
+        done
+    fi
+
+    # M2582: the Iris video firmware, for the same reason as the GPU's above.
+    # The distro ships no qcom/vpu directory, so it is created here.
+    if [ -d /lib/firmware/qcom/vpu ]; then
+        mkdir -p "$DISTRO_ROOT/lib/firmware/qcom/vpu" 2>/dev/null
+        for _fw in /lib/firmware/qcom/vpu/*.mbn; do
+            [ -f "$_fw" ] || continue
+            if cp -f "$_fw" "$DISTRO_ROOT/lib/firmware/qcom/vpu/" 2>/dev/null; then
+                say "video firmware: ${_fw##*/} installed into the distro root"
+            else
+                say "video firmware: could not install ${_fw##*/}"
+            fi
+        done
+    fi
+
+    # Start the remoteproc from userspace: a remote processor that fails to
+    # come up can take the machine with it, so report and keep booting.
+    if [ -x /sbin/m2582-adsp ]; then
+        /sbin/m2582-adsp start || say "adsp: start failed; continuing without it"
+    fi
+
+    # Boot summary: what is worth knowing on a boot where nobody is attached.
+    say "  build    : $(tr ' ' '\n' < /proc/cmdline | grep meizu.build || echo '(no stamp)')"
+    say "  rootfs   : $DISTRO_ROOT"
+    say "  udc      : $(ls /sys/class/udc 2>/dev/null | tr '\n' ' ')"
+    say "  speed    : $(cat /sys/class/udc/*/state 2>/dev/null || echo none) @ $(cat /sys/class/udc/*/current_speed 2>/dev/null || echo none)"
+    # Hand the serial port over: the getty and the log mirror cannot share
+    # /dev/ttyGS0 without interleaving, so stop the mirror first.
+    if [ -n "${LOG_DELIVERY_PID:-}" ]; then
+        kill "$LOG_DELIVERY_PID" 2>/dev/null
+        # The kill reaches only the subshell; its `cat /dev/kmsg` child is not
+        # signalled, so find whoever still holds the tty and stop it.
+        for _f in /proc/[0-9]*/fd; do
+            _p=${_f#/proc/}
+            _p=${_p%/fd}
+            [ "$_p" = "$$" ] && continue
+            if ls -l "$_f" 2>/dev/null | grep -q ttyGS0; then
+                kill "$_p" 2>/dev/null
+            fi
+        done
+        say "kmsg mirror stopped"
+    fi
+
+    # switch_root, not chroot: a chroot leaves the mount namespace rooted in the
+    # initramfs and create_user_ns() then rejects PrivateUsers= services (UPower).
+    say "root handover: switch_root $DISTRO_ROOT /sbin/init"
+    if [ -n "${BOOST_HELPER_PID:-}" ]; then
+        kill "$BOOST_HELPER_PID" 2>/dev/null
+        wait "$BOOST_HELPER_PID" 2>/dev/null
+    fi
+    sync
+    mount --make-rprivate / || {
+        say "root handover: could not make mounts private"
+        while :; do sleep 3600; done
+    }
+    for m in proc sys run tmp dev; do
+        if ! umount "$DISTRO_ROOT/$m" ||
+           ! mount --move "/$m" "$DISTRO_ROOT/$m"; then
+            echo "root handover: failed to move /$m" > "$DISTRO_ROOT/dev/kmsg"
+            while :; do sleep 3600; done
+        fi
+    done
+    exec switch_root "$DISTRO_ROOT" /sbin/init
+
+    # Only reached if the handover itself failed.
+    say "!!! root handover to $DISTRO_ROOT /sbin/init returned"
+fi
+
+# Keep PID 1 alive even when the USB cable is absent or the getty exits.
+while :; do
+    sleep 3600 &
+    wait "$!"
+done

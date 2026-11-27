@@ -1,0 +1,24 @@
+#!/sbin/openrc-run
+# M2582: put the USB gadget's network address on its interface.
+#
+# The gadget itself (CDC ACM console + CDC NCM network) is composed and bound by
+# the initramfs, which has no "ip" binary and therefore cannot address the
+# interface. This service is the distro-side half: it runs in the default
+# runlevel, once iproute2 is reachable, and applies the address.
+#
+# The script is installed into the persistent root by the initramfs under
+# /usr/local/sbin -- a directory the initramfs itself never populates.
+
+description="M2582 USB gadget network"
+
+GADGET=/usr/local/sbin/m2582-usb-gadget
+
+start() {
+	if [ ! -x "$GADGET" ]; then
+		ewarn "$GADGET is missing; the USB gadget network was not configured"
+		return 0
+	fi
+	ebegin "Configuring the USB gadget network"
+	"$GADGET" --net-up-only
+	eend $?
+}

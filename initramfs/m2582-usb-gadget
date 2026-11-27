@@ -1,0 +1,314 @@
+#!/bin/sh
+# M2582: compose the USB gadget over configfs.
+#
+# The board has exactly one USB port and therefore exactly one gadget. This is
+# the only place that decides what that gadget is, so the CDC ACM console and
+# whatever else is needed (NCM for throughput, mass storage for images) are
+# built together or not at all.
+#
+# Usage: m2582-usb-gadget [options]
+#   --ncm           add CDC NCM  (default when no function is named; Linux
+#                                 host, fastest)
+#   --ecm           add CDC ECM  (interoperable fallback)
+#   --rndis         add RNDIS    (Windows)
+#   --storage FILE  add mass storage backed by FILE
+#   --readonly      export --storage as read-only
+#   --no-acm        do not add the CDC ACM console
+#   --no-net-up     do not configure the network interface
+#   --ifname NAME   network interface name (default usb0)
+#   --addr A.B.C.D/N  address for the interface (default 192.168.42.1/24)
+#   --rebind        tear down an existing composition first
+#   --net-up-only   skip the gadget entirely and just configure the interface
+#   --install DIR   install this script and its OpenRC service into the distro
+#                   root at DIR, so the address is applied on every later boot
+#
+# Only what the initramfs BusyBox and the distro root both have is used. The
+# teardown path needs rm and rmdir, so it only runs under --rebind, which is a
+# distro-side operation.
+
+G=/sys/kernel/config/usb_gadget/m2582
+LOG=${M2582_GADGET_LOG:-/tmp/m2582-gadget.log}
+IFNAME=usb0
+ADDR=192.168.42.1/24
+USE_ACM=1
+NET_UP=1
+NET_UP_ONLY=0
+REBIND=0
+STORAGE=
+STORAGE_RO=0
+NETFUNCS=
+FUNCS_NAMED=0
+INSTALL_DIR=
+
+say() {
+	echo "$*"
+	echo "$*" >>"$LOG" 2>/dev/null
+}
+
+add_net() {
+	case " $NETFUNCS " in
+	*" $1 "*) ;;
+	*) NETFUNCS="$NETFUNCS $1" ;;
+	esac
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--ncm) add_net ncm; FUNCS_NAMED=1 ;;
+	--ecm) add_net ecm; FUNCS_NAMED=1 ;;
+	--rndis) add_net rndis; FUNCS_NAMED=1 ;;
+	--storage) STORAGE=$2; shift; FUNCS_NAMED=1 ;;
+	--readonly) STORAGE_RO=1 ;;
+	--no-acm) USE_ACM=0 ;;
+	--no-net-up) NET_UP=0 ;;
+	--ifname) IFNAME=$2; shift ;;
+	--addr) ADDR=$2; shift ;;
+	--rebind) REBIND=1 ;;
+	--net-up-only) NET_UP_ONLY=1 ;;
+	--install) INSTALL_DIR=$2; shift ;;
+	*) echo "m2582-usb-gadget: unknown option $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+
+: >"$LOG" 2>/dev/null
+
+# With no function named the intent is "the console plus the network", which is
+# what this board wants for ordinary bring-up work.
+if [ "$FUNCS_NAMED" = 0 ]; then
+	NETFUNCS=" ncm"
+fi
+
+# The interface only exists once a network function is linked and the DWC3 is
+# done probing, so wait for it rather than racing it.  The address is flushed
+# first because this runs on every boot and a second "ip addr add" of the same
+# prefix would leave two addresses rather than fail cleanly.
+net_up() {
+	if [ ! -x /sbin/ip ] && [ ! -x /bin/ip ]; then
+		say "network: no ip binary here; $IFNAME left to userspace"
+		return 0
+	fi
+	i=0
+	while [ $i -lt "$1" ]; do
+		[ -d "/sys/class/net/$IFNAME" ] && break
+		i=$((i + 1))
+		sleep 1
+	done
+	if [ -d "/sys/class/net/$IFNAME" ]; then
+		ip addr flush dev "$IFNAME" 2>>"$LOG"
+		ip addr add "$ADDR" dev "$IFNAME" 2>>"$LOG"
+		ip link set "$IFNAME" up 2>>"$LOG"
+		say "network: $IFNAME up with $ADDR"
+	else
+		say "network: $IFNAME never appeared"
+	fi
+}
+
+# --net-up-only must not require configfs: it only touches the netdevice, and
+# the distro's init does not mount configfs (the initramfs does, and its mount
+# is gone by the time the distro is PID 1).  Keeping this check ahead of the
+# configfs guard matters.
+if [ "$NET_UP_ONLY" = 1 ]; then
+	net_up 30
+	exit 0
+fi
+
+# Install into a distro root.  The address has to be applied on every boot, and
+# the initramfs is the only place that has a current copy of this script but no
+# "ip"; the distro has "ip" but a copy of this script that goes stale as soon
+# as the kernel does.  Installing both halves closes that loop.
+#
+# The hook is an OpenRC service rather than an inittab line: /etc/inittab on the
+# running root is OpenRC-based and gets rewritten.
+if [ -n "$INSTALL_DIR" ]; then
+	if [ ! -d "$INSTALL_DIR/etc" ]; then
+		say "install: $INSTALL_DIR is not a root filesystem"
+		exit 1
+	fi
+	mkdir -p "$INSTALL_DIR/usr/local/sbin" "$INSTALL_DIR/etc/init.d" \
+		"$INSTALL_DIR/etc/runlevels/default" "$INSTALL_DIR/etc/local.d" 2>>"$LOG"
+	# One source of truth for the script itself: /init copies this very file to
+	# /usr/local/sbin before calling --install, so there is nothing to copy here.
+	if [ ! -x "$INSTALL_DIR/usr/local/sbin/m2582-usb-gadget" ]; then
+		say "install: $INSTALL_DIR/usr/local/sbin/m2582-usb-gadget is missing"
+		exit 1
+	fi
+	cp /sbin/m2582-usb-net "$INSTALL_DIR/etc/init.d/m2582-usb-net" 2>>"$LOG" ||
+		cp /etc/init.d/m2582-usb-net "$INSTALL_DIR/etc/init.d/m2582-usb-net" 2>>"$LOG"
+	chmod 755 "$INSTALL_DIR/etc/init.d/m2582-usb-net" 2>/dev/null
+	ln -sf /etc/init.d/m2582-usb-net "$INSTALL_DIR/etc/runlevels/default/m2582-usb-net" 2>>"$LOG"
+	# local.d is the path that actually runs: "local" is already in the default
+	# runlevel and runs every *.start in that directory, while the init.d service
+	# above is not started at all on this root.
+	cat > "$INSTALL_DIR/etc/local.d/m2582-usb-net.start" <<'STARTEOF'
+#!/bin/sh
+# M2582: network over the USB gadget. Installed by the initramfs, which also
+# installs the script this calls. Runs from openrc's "local" service -- the
+# service openrc actually starts on this root.
+#
+# Every line of output is also appended to a log, because openrc's "local"
+# redirects a service's stdout to /dev/null unless rc_verbose is set, so a
+# failure here would otherwise be completely silent.
+LOG=/run/m2582-usb-net.log
+{
+	echo "=== $(date '+%H:%M:%S' 2>/dev/null) local.d hook"
+	echo "gadget: $(ls -l /usr/local/sbin/m2582-usb-gadget 2>&1)"
+	echo "usb0:   $(cat /sys/class/net/usb0/operstate 2>&1)"
+	if [ -x /usr/local/sbin/m2582-usb-gadget ]; then
+		/usr/local/sbin/m2582-usb-gadget --net-up-only
+		echo "rc=$?"
+	else
+		echo "gadget script missing"
+	fi
+	echo "usb0 after: $(ip -br addr show usb0 2>&1)"
+} >> "$LOG" 2>&1
+
+# sshd, so the network is usable for interactive work and not only for bulk
+# transfer. The rootfs ships openssh but no host keys and leaves sshd out of
+# every runlevel; a failure is logged rather than fatal, since the interface
+# being up is what this hook is for.
+{
+	echo "--- sshd"
+	if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
+		ssh-keygen -A 2>&1
+		echo "host keys generated"
+	fi
+	if ! grep -q '^PermitRootLogin' /etc/ssh/sshd_config 2>/dev/null; then
+		echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config
+	fi
+	rc-update add sshd default 2>&1
+	rc-service sshd status >/dev/null 2>&1 || rc-service sshd start 2>&1
+	echo "sshd: $(rc-service sshd status 2>&1)"
+} >> "$LOG" 2>&1
+
+STARTEOF
+	chmod 755 "$INSTALL_DIR/etc/local.d/m2582-usb-net.start" 2>/dev/null
+	sync
+	say "install: $INSTALL_DIR/etc/local.d/m2582-usb-net.start"
+	exit 0
+fi
+
+if [ ! -d /sys/kernel/config/usb_gadget ]; then
+	say "no configfs usb_gadget: is configfs mounted at /sys/kernel/config?"
+	exit 1
+fi
+
+if [ "$REBIND" = 1 ] && [ -d "$G" ]; then
+	# Release the UDC first or the function directories stay busy.
+	if [ -s "$G/UDC" ]; then
+		echo "" >"$G/UDC" 2>>"$LOG"
+	fi
+	for l in "$G"/configs/*/*; do
+		[ -L "$l" ] && rm -f "$l"
+	done
+	rmdir "$G"/configs/*/strings/* "$G"/configs/* 2>/dev/null
+	rmdir "$G"/functions/* 2>/dev/null
+	rmdir "$G"/strings/* "$G" 2>/dev/null
+fi
+
+if [ -d "$G/functions" ]; then
+	say "gadget already composed at $G; use --rebind to recompose it"
+	exit 0
+fi
+
+set -e
+mkdir -p "$G"
+echo 0x1d6b >"$G/idVendor"
+echo 0x0104 >"$G/idProduct"
+echo 0x0100 >"$G/bcdDevice"
+echo 0x0200 >"$G/bcdUSB"
+mkdir -p "$G/strings/0x409"
+echo "MEIZU" >"$G/strings/0x409/manufacturer"
+echo "MEIZU 22 (M2582)" >"$G/strings/0x409/product"
+echo "0123456789" >"$G/strings/0x409/serialnumber"
+mkdir -p "$G/configs/c.1/strings/0x409"
+echo "M2582" >"$G/configs/c.1/strings/0x409/configuration"
+echo 500 >"$G/configs/c.1/MaxPower"
+set +e
+
+# MAC addresses are pinned so the host always sees the same device: a random
+# address per boot would leave stale ARP entries behind and make "the link is
+# flaky" impossible to distinguish from "the address changed".
+for fn in $NETFUNCS; do
+	F="$G/functions/$fn.usb0"
+	mkdir -p "$F" 2>>"$LOG"
+	if [ ! -d "$F" ]; then
+		say "function: $fn FAILED to initialise (see $LOG)"
+		continue
+	fi
+	echo "02:1d:6b:01:04:01" >"$F/dev_addr" 2>>"$LOG"
+	echo "02:1d:6b:01:04:02" >"$F/host_addr" 2>>"$LOG"
+	echo "$IFNAME" >"$F/ifname" 2>>"$LOG"
+	echo 10 >"$F/qmult" 2>>"$LOG"
+	if [ "$fn" = ncm ]; then
+		echo 8000 >"$F/max_segment_size" 2>>"$LOG"
+	fi
+	if [ "$fn" = rndis ]; then
+		# Windows matches on these two; without them the device comes up as
+		# an unknown network adapter.
+		echo "RNDIS" >"$F/os_desc/interface.rndis/compatible_id" 2>>"$LOG"
+		echo "5162001" >"$F/os_desc/interface.rndis/sub_compatible_id" 2>>"$LOG"
+	fi
+	ln -sf "$F" "$G/configs/c.1/" 2>>"$LOG"
+	say "function: $fn -> $IFNAME"
+done
+
+if [ "$USE_ACM" = 1 ]; then
+	F="$G/functions/acm.usb0"
+	mkdir -p "$F" 2>>"$LOG"
+	if [ -d "$F" ]; then
+		ln -sf "$F" "$G/configs/c.1/" 2>>"$LOG"
+		say "function: acm -> /dev/ttyGS0"
+	else
+		say "function: acm FAILED to initialise (see $LOG)"
+	fi
+fi
+
+if [ -n "$STORAGE" ]; then
+	F="$G/functions/mass_storage.usb0"
+	mkdir -p "$F" 2>>"$LOG"
+	if [ -d "$F" ]; then
+		if [ -b "$STORAGE" ] || [ -f "$STORAGE" ]; then
+			echo "$STORAGE" >"$F/lun.0/file" 2>>"$LOG"
+		else
+			say "storage: $STORAGE not present; set lun.0/file later"
+		fi
+		if [ "$STORAGE_RO" = 1 ]; then
+			# "cdrom" also keeps a host from trying to partition or write an
+			# image it is only supposed to read.
+			echo 1 >"$F/lun.0/ro" 2>>"$LOG"
+			echo 1 >"$F/lun.0/cdrom" 2>>"$LOG"
+		fi
+		ln -sf "$F" "$G/configs/c.1/" 2>>"$LOG"
+		say "function: mass_storage -> $STORAGE"
+	else
+		say "function: mass_storage FAILED to initialise (see $LOG)"
+	fi
+fi
+
+# Bind as soon as the UDC exists. It is created by the DWC3 glue well after PID
+# 1 starts, so this waits rather than giving up.
+U=""
+i=0
+while [ $i -lt 30 ]; do
+	U=$(ls /sys/class/udc 2>/dev/null | head -1)
+	[ -n "$U" ] && break
+	i=$((i + 1))
+	sleep 1
+done
+
+if [ -z "$U" ]; then
+	say "no UDC after 30s: gadget not bound"
+	exit 1
+fi
+
+echo "$U" >"$G/UDC" 2>>"$LOG"
+if [ $? -ne 0 ]; then
+	say "binding $U failed (see $LOG)"
+	exit 1
+fi
+say "bound UDC $U"
+
+if [ "$NET_UP" = 1 ] && [ -n "$NETFUNCS" ]; then
+	net_up 30
+fi

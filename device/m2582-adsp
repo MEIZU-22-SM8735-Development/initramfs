@@ -1,0 +1,164 @@
+#!/bin/sh
+# M2582: bring the ADSP up, and with it the charger/fuel-gauge service.
+#
+# The ADSP is declared with auto_boot off (see the tuna_adsp_resource comment in
+# drivers/remoteproc/qcom_q6v5_pas.c), so nothing happens until this asks for
+# it.  That is on purpose: the firmware is 20 MB that lives on the persistent
+# root instead of the initramfs, and a remote processor that fails to come up
+# takes the machine with it -- so the boot has to be something that can also
+# *not* happen.
+#
+# usage: m2582-adsp start|stop|status|fw-check
+#
+# Everything this prints is also written to the kernel log by the drivers
+# themselves; the point of the script is the order and the checks, not the
+# information.
+
+set -u
+
+FW_DIR=${M2582_ADSP_FW:-/lib/firmware/qcom/tuna}
+PROC=/sys/class/remoteproc
+PS=/sys/class/power_supply
+LOG=/tmp/m2582-adsp.log
+
+say() {
+	echo "m2582-adsp: $*"
+	echo "m2582-adsp: $*" >>"$LOG" 2>/dev/null
+}
+
+find_rproc() {
+	for d in "$PROC"/remoteproc*; do
+		[ -r "$d/name" ] || continue
+		[ "$(cat "$d/name" 2>/dev/null)" = adsp ] || continue
+		echo "$d"
+		return 0
+	done
+	return 1
+}
+
+# The remoteproc's name is the driver's sysmon name, "adsp", not the address --
+# the same driver names its CDSP instance "cdsp", so this keeps working when
+# that one is added.
+fw_check() {
+	missing=
+	for f in adsp.mdt adsp_dtb.mdt; do
+		[ -f "$FW_DIR/$f" ] || missing="$missing $f"
+	done
+	if [ -n "$missing" ]; then
+		say "firmware missing in $FW_DIR:$missing"
+		say "copy the files from the firmware repository (adsp-fw/) into $FW_DIR"
+		return 1
+	fi
+	# The .mdt tables name their segments, so the segment count is derived from
+	# the firmware rather than hard-coded here.  A missing segment shows up as
+	# "error -2 loading adsp.bNN" from the kernel at load time; this just says
+	# so earlier.
+	n=$(ls "$FW_DIR"/adsp.b[0-9][0-9] 2>/dev/null | wc -l)
+	nd=$(ls "$FW_DIR"/adsp_dtb.b[0-9][0-9] 2>/dev/null | wc -l)
+	if [ "$n" -lt 40 ] || [ "$nd" -lt 1 ]; then
+		say "only $n adsp segments and $nd adsp_dtb segments in $FW_DIR"
+		return 1
+	fi
+	say "firmware: $n adsp segments, $nd adsp_dtb segments"
+	return 0
+}
+
+state_of() {
+	cat "$1/state" 2>/dev/null || echo unknown
+}
+
+wait_state() {
+	d=$1 want=$2 i=0
+	while [ "$i" -lt 40 ]; do
+		[ "$(state_of "$d")" = "$want" ] && return 0
+		sleep 0.25
+		i=$((i + 1))
+	done
+	return 1
+}
+
+start() {
+	# A gated-off ADSP is not a failure: the subsystem switch is how a boot
+	# deliberately leaves it out, so say which case this is and succeed.
+	d=$(find_rproc) || {
+		if [ -r /proc/m2582_features ] && 		   grep -q '^adsp  *off' /proc/m2582_features; then
+			say "gated off (m2582.features); nothing to start"
+			return 0
+		fi
+		say "no adsp remoteproc in $PROC"
+		return 1
+	}
+	[ "$(state_of "$d")" = running ] && { say "already running"; return 0; }
+	fw_check || return 1
+	say "starting $d"
+	echo start >"$d/state" 2>>"$LOG" || { say "start failed"; return 1; }
+	if wait_state "$d" running; then
+		say "running"
+	else
+		say "still $(state_of "$d") after 10 s -- see dmesg"
+		return 1
+	fi
+	# The charger service is an rpmsg channel on the ADSP's glink edge.  It
+	# appears once the ADSP is up and the firmware has announced it, which is
+	# after the state turns running, so this waits rather than reports.
+	# The supply is named qcom-battmgr-bat by mainline's battmgr; the older
+	# Alpine-era driver called it plain "battery".  Waiting for the wrong name
+	# is what made this look like a failure for 10 s on every boot even though
+	# the remoteproc had come up in 1.2 s.
+	BAT=
+	i=0
+	while [ "$i" -lt 40 ]; do
+		for _c in battery qcom-battmgr-bat; do
+			[ -d "$PS/$_c" ] && { BAT="$PS/$_c"; break; }
+		done
+		[ -n "$BAT" ] && break
+		sleep 0.25
+		i=$((i + 1))
+	done
+	if [ -n "$BAT" ]; then
+		say "power supplies: $(ls "$PS" | tr '\n' ' ')"
+		[ -r "$BAT/capacity" ] && \
+			say "capacity: $(cat "$BAT/capacity")%"
+		[ -r "$BAT/voltage_now" ] && \
+			say "voltage: $(cat "$BAT/voltage_now") uV"
+	else
+		say "no battery power supply yet; check m2582.features= and dmesg"
+		return 1
+	fi
+	return 0
+}
+
+stop() {
+	d=$(find_rproc) || { say "no adsp remoteproc in $PROC"; return 1; }
+	[ "$(state_of "$d")" = offline ] && { say "already offline"; return 0; }
+	echo stop >"$d/state" 2>>"$LOG"
+	wait_state "$d" offline && say "offline" || say "still $(state_of "$d")"
+}
+
+status() {
+	d=$(find_rproc) && say "remoteproc: $d state=$(state_of "$d")" \
+		|| say "remoteproc: none registered"
+	[ -r /proc/m2582_features ] && {
+		say "feature gate:"
+		sed 's/^/    /' /proc/m2582_features
+	}
+	if [ -d "$PS" ]; then
+		for p in "$PS"/*; do
+			[ -r "$p/type" ] || continue
+			printf 'm2582-adsp: %-12s %s' "${p##*/}" "$(cat "$p/type")"
+			[ -r "$p/online" ] && printf ' online=%s' "$(cat "$p/online")"
+			[ -r "$p/status" ] && printf ' status=%s' "$(cat "$p/status")"
+			[ -r "$p/capacity" ] && printf ' capacity=%s' \
+				"$(cat "$p/capacity")"
+			echo
+		done
+	fi
+}
+
+case "${1:-status}" in
+start) start ;;
+stop) stop ;;
+status) status ;;
+fw-check) fw_check ;;
+*) echo "usage: $0 start|stop|status|fw-check" >&2; exit 2 ;;
+esac

@@ -1,0 +1,13 @@
+#!/bin/sh
+export PATH=/bin:/sbin HOME=/root TERM=vt100
+export PS1='m2582-ramfs# '
+cd /root
+echo
+echo 'Meizu M2582 Linux bring-up: USB CDC ACM shell'
+echo 'Diagnostic root shell, no password; use only on your trusted test host.'
+echo 'No phone partitions are mounted. UFS disks are marked read-only.'
+echo 'Run: diagnose       (hardware summary and complete kernel log)'
+echo 'Run: dmesg          (replay kernel logs, including before USB connected)'
+echo 'Run: reboot -f      (return control to the bootloader)'
+uname -a
+exec /bin/sh -i

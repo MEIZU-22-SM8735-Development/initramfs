@@ -1,0 +1,112 @@
+#!/bin/sh
+# M2582: bring the input stack and the compositor up at boot.
+#
+# Installed into the persistent root by the initramfs on every boot (see
+# "install" in init), and started either by the OpenRC service
+# m2582-session.initd or by its inittab fallback line.  Both routes exist
+# because this root's inittab is rewritten by OpenRC between boots while the
+# runlevel symlink survives, and a boot hook that only sometimes runs is worse
+# than two idempotent ones.  Everything below is therefore idempotent.
+#
+#   * udevd must run before the compositor: libinput enumerates devices out of
+#     the udev database, so with no database Weston starts with "no input
+#     devices found" while evtest and udevadm look perfect.  eudev
+#     additionally needs inotify, i.e. CONFIG_INOTIFY_USER.
+#   * seatd gives the compositor its DRM seat; without it the DRM backend
+#     refuses to start.
+#   * The backlight is capped at 320/8191 (the owner's standing rule); it is
+#     not raised here, so the level stays readable.
+#   * weston-terminal needs /dev/pts; devpts is not mounted for us and the
+#     client fails with "failed to fork and create pty" without it.
+#
+# Escape hatch: touch /root/.m2582-no-session and nothing below starts.
+[ -e /root/.m2582-no-session ] && exit 0
+
+LOG=/tmp/m2582-session.log
+exec >>"$LOG" 2>&1
+echo "=== m2582-session: $(date) ==="
+
+# /dev/pts, so the terminal inside Weston can allocate a pty.
+mountpoint -q /dev/pts 2>/dev/null || mount -t devpts devpts /dev/pts 2>/dev/null
+
+for _b in /sys/class/backlight/*/brightness; do
+	[ -w "$_b" ] && echo 320 > "$_b"
+done
+
+mkdir -p /run/udev
+if [ -x /sbin/udevd ] && ! pidof udevd >/dev/null 2>&1; then
+	/sbin/udevd --daemon
+fi
+if command -v udevadm >/dev/null 2>&1; then
+	udevadm trigger --action=add >/dev/null 2>&1
+	udevadm settle -t 15 >/dev/null 2>&1
+	if udevadm info /dev/input/event2 2>/dev/null | grep -q ID_INPUT_TOUCHSCREEN=1
+	then
+		echo "touchscreen tagged on /dev/input/event2"
+	else
+		echo "WARNING: /dev/input/event2 has no ID_INPUT_TOUCHSCREEN tag"
+	fi
+fi
+
+if ! pidof seatd >/dev/null 2>&1; then
+	seatd -g root >/tmp/seatd.log 2>&1 &
+	sleep 1
+fi
+
+mkdir -p /run/weston
+if ! pidof weston >/dev/null 2>&1; then
+	# GL first: hardware rendering is the point of this port.  The pixman
+	# fallback is a floor -- a machine whose GPU is mid-bring-up should still
+	# show a desktop rather than nothing, and the two renderers are told apart
+	# in /tmp/weston.log.
+	XDG_RUNTIME_DIR=/run/weston WAYLAND_DISPLAY=wayland-1 \
+		weston --backend=drm --drm-device=card0 --renderer=gl \
+		       --continue-without-input --no-config \
+		       --log=/tmp/weston.log &
+	sleep 10
+	if ! pidof weston >/dev/null 2>&1; then
+		echo "GL renderer did not come up; retrying with pixman"
+		XDG_RUNTIME_DIR=/run/weston WAYLAND_DISPLAY=wayland-1 \
+			weston --backend=drm --drm-device=card0 --renderer=pixman \
+			       --continue-without-input --no-config \
+			       --log=/tmp/weston.log &
+		sleep 6
+	fi
+	if pidof weston >/dev/null 2>&1; then
+		XDG_RUNTIME_DIR=/run/weston WAYLAND_DISPLAY=wayland-1 \
+			weston-terminal >/tmp/m2582-wterm.log 2>&1 &
+		echo "weston up (see /tmp/weston.log); terminal launched"
+	else
+		echo "weston did not start; see /tmp/weston.log"
+	fi
+fi
+
+# Evidence, in one file: a hangcheck leaves the GPU unrecoverable and a reboot
+# clears the interesting part of dmesg, so the questions every "is the GPU
+# working / does touch work" check turns into are answered here while they are
+# still true.
+{
+	echo "=== m2582 report: $(date) ==="
+	echo "--- cmdline";  grep -o 'meizu.build=[0-9-]*' /proc/cmdline
+	echo "--- gpu power"; cat /sys/bus/platform/devices/3d37000.gmu/power/runtime_status
+			      cat /sys/bus/platform/devices/3d00000.gpu/power/runtime_status
+	echo "--- pre-slumber timeouts (want 0):"; dmesg | grep -c PREPARE_SLUMBER
+	echo "--- dmesg (gpu)"
+	dmesg | grep -iE 'gmu|adreno|rcg|PREPARE_SLUMBER|hangcheck|exception|abort' | tail -40
+	echo "--- weston renderer"
+	grep -E 'Using GL renderer|Using Pixman renderer|GL renderer:|GL vendor:' /tmp/weston.log 2>/dev/null
+	echo "--- input"
+	udevadm info /dev/input/event2 2>/dev/null | grep -E 'ID_INPUT|DEVNAME'
+	echo "weston input fds: $(ls -l /proc/$(pidof weston 2>/dev/null)/fd 2>/dev/null | grep -c input)"
+} > /tmp/m2582-report.txt 2>&1
+
+# A CP hang leaves a devcoredump that can only be read once (the kernel drops it
+# as soon as the file is closed), so keep it in tmpfs for whoever looks at the
+# failure later.  Guarded: the device only exists after something went wrong.
+if [ -r /sys/class/devcoredump/devcd0/data ]; then
+	cat /sys/class/devcoredump/devcd0/data > /tmp/m2582-devcoredump.txt 2>/dev/null
+	echo "gpu devcoredump: $(wc -c < /tmp/m2582-devcoredump.txt 2>/dev/null) bytes in /tmp/m2582-devcoredump.txt"
+fi
+
+echo "wrote /tmp/m2582-report.txt"
+echo "=== m2582-session done ==="

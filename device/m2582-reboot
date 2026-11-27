@@ -1,0 +1,49 @@
+#!/bin/sh
+#
+# m2582-reboot -- reboot this phone into a chosen bootloader mode.
+#
+# nvmem-reboot-mode writes the restart reason into the PMK8550 SDAM2 field
+# (offset 0x48, seven bits) on the way down, and the bootloader reads that field
+# to decide between Linux, recovery and fastboot. Values, measured on the board
+# by writing the field directly and watching where the board came up:
+#
+#     0x01  recovery      (mode-recovery, from pmk8550.dtsi)
+#     0x02  bootloader    (mode-bootloader, from pmk8550.dtsi)
+#     0x7f  normal        (mode-normal, added in meizu-m2582.dts; the bootloader
+#                          prints "Boot reason: 0x%x not handled, defaulting to
+#                          Normal Boot", so an unrecognised value boots Linux)
+#
+# busybox's reboot(1) accepts only [-d DELAY] [-nf] and has no way to pass a
+# mode string, and /sys/class/reboot-mode exposes only a read-only list of the
+# modes it knows. The mode has to reach the kernel through reboot(2).
+#
+# Note for anyone tempted to call libc's reboot() directly: on musl and glibc
+# that symbol is the BSD one-argument form, and passing four arguments gets
+# EINVAL. The raw syscall is required. SYS_reboot is 142 on arm64.
+#
+# Usage:
+#     m2582-reboot                # normal reboot into Linux
+#     m2582-reboot bootloader     # fastboot
+#     m2582-reboot recovery       # recovery
+#
+mode=${1:-normal}
+sync
+
+# The compiled helper first: the image on the board has no python3, and going
+# straight to python3 silently did nothing there.
+for helper in /usr/local/bin/m2582-reboot.bin /usr/bin/m2582-reboot.bin \
+	      /sbin/m2582-reboot.bin; do
+	[ -x "$helper" ] && exec "$helper" "$mode"
+done
+
+# Fallback for a host or a distro that does have python3.
+python3 -c '
+import ctypes, sys
+mode = sys.argv[1]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall(142, 0xfee1dead, 672274793, 0xa1b2c3d4, mode.encode())
+# Only reached if the syscall failed; a successful call never returns.
+print("m2582-reboot: reboot(%s) failed: %s" % (mode, ctypes.get_errno()),
+      file=sys.stderr)
+sys.exit(1)
+' "$mode"

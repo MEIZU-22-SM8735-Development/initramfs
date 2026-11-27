@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+# M2582: the session hook, in the default runlevel.
+#
+# A thin wrapper: m2582-session does the work, this only gives OpenRC a handle
+# on it so the boot is not held up (the script waits for Weston on purpose) and
+# so it can be stopped from the console with "rc-service m2582-session stop".
+#
+# Installed into the persistent root by the initramfs on every boot, together
+# with the script itself and the /etc/runlevels/default symlink.
+
+description="M2582 input stack and compositor (udev, seatd, weston)"
+
+start() {
+	ebegin "Starting the M2582 session"
+	/usr/local/bin/m2582-session &
+	eend 0
+}
+
+stop() {
+	ebegin "Stopping the M2582 session"
+	for _p in weston weston-terminal seatd; do
+		pidof "$_p" >/dev/null 2>&1 && kill $(pidof "$_p") 2>/dev/null
+	done
+	eend 0
+}
